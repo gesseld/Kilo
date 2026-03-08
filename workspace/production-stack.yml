@@ -18,7 +18,6 @@ services:
       timeout: 5s
       retries: 5
     deploy:
-      name: temporal-postgres
       resources:
         limits:
           memory: 512M
@@ -35,7 +34,6 @@ services:
       timeout: 5s
       retries: 5
     deploy:
-      name: temporal-redis
       resources:
         limits:
           memory: 256M
@@ -51,29 +49,23 @@ services:
       - POSTGRES_PWD=docintel123
       - DBNAME=temporal
       - VISIBILITY_DBNAME=temporal_visibility
-      - DYNAMIC_CONFIG_FILE_PATH=/etc/temporal/dynamicconfig.yaml
       - TEMPORAL_SERVER_FLAGS=--allow-no-auth
-      - TEMPORAL_ADDRESS=0.0.0.0:7233
-    volumes:
-      - ../temporal/config/dynamicconfig.yaml:/etc/temporal/dynamicconfig.yaml:ro
+      - PROMETHEUS_ENDPOINT=0.0.0.0:9090
     ports:
       - "7233:7233"
-      - "8080:8080"
+      - "9090:9090"
     networks:
       - dip-final-network
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/metrics"]
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:9090/metrics || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 5
       start_period: 60s
     deploy:
-      name: temporal
-      restart_policy:
-        condition: on-failure
       resources:
         limits:
-          memory: 512M
+          memory: 1G
 
   temporal-ui:
     image: temporalio/ui:2.31.2
@@ -84,7 +76,7 @@ services:
       - TEMPORAL_AUTH_ENABLED=false
       - TEMPORAL_TLS_ENABLED=false
     ports:
-      - "8088:8080"
+      - "8080:8080"
     networks:
       - dip-final-network
     healthcheck:
@@ -94,7 +86,6 @@ services:
       retries: 3
       start_period: 30s
     deploy:
-      name: temporal-ui
       resources:
         limits:
           memory: 128M
@@ -118,98 +109,8 @@ services:
       start_period: 30s
     entrypoint: ["sleep", "infinity"]
     deploy:
-      name: temporal-admin
       restart_policy:
         condition: none
-      resources:
-        limits:
-          memory: 128M
-
-  temporal-worker:
-    image: container-d-worker:latest
-    hostname: temporal-worker
-    environment:
-      - TEMPORAL_HOST=temporal
-      - TEMPORAL_PORT=7233
-      - TEMPORAL_NAMESPACE=docintel
-      - TEMPORAL_TASK_QUEUE=docintel-ingestion-queue
-      - DOCINTEL_MINIO_ENDPOINT=minio:9000
-      - DOCINTEL_MINIO_BUCKET=docintel-ingest
-      - DOCINTEL_MINIO_ACCESS_KEY=minioadmin
-      - DOCINTEL_MINIO_SECRET_KEY=minioadmin123
-      - DOCINTEL_POSTGRES_HOST=temporal-postgres
-      - DOCINTEL_POSTGRES_PORT=5432
-      - DOCINTEL_POSTGRES_DB=docintel
-      - DOCINTEL_POSTGRES_USER=docintel
-      - DOCINTEL_POSTGRES_PASSWORD=docintel123
-      - DOCINTEL_REDIS_URL=redis://temporal-redis:6379/0
-    volumes:
-      - ../config:/config:ro
-      - ingest_staging:/tmp/ingest:rw
-    networks:
-      - dip-final-network
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9090/health')"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 60s
-    deploy:
-      name: temporal-worker
-      resources:
-        limits:
-          memory: 512M
-
-  minio:
-    image: minio/minio:latest
-    hostname: temporal-minio
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin123
-    volumes:
-      - minio_data:/data
-    networks:
-      - dip-final-network
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-    deploy:
-      name: temporal-minio
-      resources:
-        limits:
-          memory: 256M
-
-  loki:
-    image: grafana/loki:3.3.2
-    hostname: temporal-loki
-    command: -config.file=/etc/loki/config.yml
-    volumes:
-      - ../loki/config.yml:/etc/loki/config.yml:ro
-    networks:
-      - dip-final-network
-    healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3100/ready"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-    deploy:
-      name: temporal-loki
-      resources:
-        limits:
-          memory: 256M
-
-  fluent-bit:
-    image: fluent/fluent-bit:3.1.9
-    hostname: temporal-fluent-bit
-    volumes:
-      - ../fluent-bit/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
-    networks:
-      - dip-final-network
-    deploy:
-      name: temporal-fluent-bit
       resources:
         limits:
           memory: 128M
@@ -220,6 +121,4 @@ networks:
 
 volumes:
   postgres_data:
-  minio_data:
   backup_staging:
-  ingest_staging:
