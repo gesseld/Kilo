@@ -1,84 +1,136 @@
 version: "3.8"
 
+# =============================================================================
+# CONTAINER D: UNIFIED DOCKER COMPOSE STACK (v2.1)
+# Cloud-Agnostic VPS Deployment with Loki 3.0 + Fluent Bit Observability
+# =============================================================================
+
+x-common-config: &common-config
+  networks:
+    - dip-final-network
+  deploy:
+    placement:
+      constraints: [node.role == manager]
+    restart_policy:
+      condition: any
+      delay: 5s
+      max_attempts: 3
+    security_opt:
+      - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp:size=100M
+
+x-secrets: &common-secrets
+  secrets:
+    - postgres_user
+    - postgres_password
+    - redis_password
+    - minio_root_user
+    - minio_root_password
+
+x-logging: &logging-config
+  logging:
+    driver: "fluentd"
+    options:
+      fluentd-address: "tcp://fluent-bit:24224"
+      tag: "{{.Name}}"
+      fluentd-async: "true"
+      fluentd-buffer-limit: "5m"
+
 services:
+  # -------------------------------------------------------------------------
+  # CORE DATA SERVICES
+  # -------------------------------------------------------------------------
+
   postgres:
+    <<: [*common-config, *common-secrets, *logging-config]
     image: pgvector/pgvector:pg15
     hostname: temporal-postgres
     environment:
-      POSTGRES_USER: docintel
-      POSTGRES_PASSWORD: docintel123
+      POSTGRES_USER_FILE: /run/secrets/postgres_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       POSTGRES_DB: docintel
+      PGDATA: /var/lib/postgresql/data/pgdata
+      # pgBackRest integration
+      PGBACKREST_STANZA: docintel
+      PGBACKREST_REPO_PATH: /backups/pgbackrest
+      PGBACKREST_ARCHIVE_ASYNC: "y"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    networks:
-      - dip-final-network
+      - backup_staging:/backups
+      - /opt/infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    command: >
+      postgres
+      -c max_connections=100
+      -c shared_buffers=256MB
+      -c effective_cache_size=768MB
+      -c wal_level=replica
+      -c archive_mode=on
+      -c archive_command='pgbackrest --stanza=docintel archive-push %p'
+      -c logging_collector=on
+      -c log_directory='/var/log/postgresql'
+      -c log_filename='postgresql-%Y-%m-%d_%H%M%S.log'
+      -c log_rotation_age=1d
+      -c log_rotation_size=100MB
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U docintel"]
+      test: ["CMD-SHELL", "pg_isready -U $$(cat /run/secrets/postgres_user) -d docintel"]
       interval: 10s
       timeout: 5s
       retries: 5
     deploy:
       resources:
         limits:
-          memory: 512M
-
-  redis:
-    image: redis:7.4-alpine
-    hostname: temporal-redis
-    command: redis-server --appendonly yes --requirepass docintel123
-    networks:
-      - dip-final-network
-    healthcheck:
-      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    deploy:
-      resources:
-        limits:
-          memory: 256M
+          memory: 1G
+          cpus: '1.0'
 
   temporal:
+    <<: [*common-config, *common-secrets, *logging-config]
     image: temporalio/server:1.23.1
     hostname: temporal
     environment:
-      - DB=postgresql
-      - DB_PORT=5432
-      - POSTGRES_SEEDS=temporal-postgres
-      - POSTGRES_USER=docintel
-      - POSTGRES_PWD=docintel123
-      - DBNAME=temporal
-      - VISIBILITY_DBNAME=temporal_visibility
-      - TEMPORAL_SERVER_FLAGS=--allow-no-auth
-      - PROMETHEUS_ENDPOINT=0.0.0.0:9090
+      DB: postgresql
+      DB_PORT: 5432
+      POSTGRES_SEEDS: temporal-postgres
+      POSTGRES_USER: docintel
+      POSTGRES_PWD_FILE: /run/secrets/postgres_password
+      DBNAME: temporal
+      VISIBILITY_DBNAME: temporal_visibility
+      DYNAMIC_CONFIG_FILE_PATH: /etc/temporal/dynamicconfig.yaml
+      TEMPORAL_SERVER_FLAGS: --allow-no-auth
+      PROMETHEUS_ENDPOINT: 0.0.0.0:9090
+      LOG_LEVEL: info
+    volumes:
+      - /opt/infra/temporal/config/dynamicconfig.yaml:/etc/temporal/dynamicconfig.yaml:ro
     ports:
       - "7233:7233"
       - "9090:9090"
-    networks:
-      - dip-final-network
     healthcheck:
       test: ["CMD-SHELL", "wget --spider -q http://localhost:9090/metrics || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 5
       start_period: 60s
+    labels:
+      - "docintel.backup.coordination=enabled"
+      - "docintel.service=temporal"
     deploy:
       resources:
         limits:
           memory: 1G
+          cpus: '0.5'
 
   temporal-ui:
+    <<: [*common-config, *logging-config]
     image: temporalio/ui:2.31.2
     hostname: temporal-ui
     environment:
       - TEMPORAL_ADDRESS=temporal:7233
-      - TEMPORAL_UI_PORT=8080
+      - TEMPORAL_UI_PORT=8081
       - TEMPORAL_AUTH_ENABLED=false
       - TEMPORAL_TLS_ENABLED=false
     ports:
-      - "8080:8080"
-    networks:
-      - dip-final-network
+      - "8081:8081"
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:8080/health"]
       interval: 30s
@@ -89,24 +141,18 @@ services:
       resources:
         limits:
           memory: 128M
+          cpus: '0.1'
 
   temporal-admin:
+    <<: [*common-config, *logging-config]
     image: temporalio/admin-tools:latest
     hostname: temporal-admin
     environment:
       - TEMPORAL_CLI_ADDRESS=temporal:7233
     volumes:
-      - ../scripts/temporal:/scripts:ro
-      - ../temporal/schema:/schema:ro
+      - ./scripts/temporal:/scripts:ro
+      - ./temporal/schema:/schema:ro
       - backup_staging:/backups:rw
-    networks:
-      - dip-final-network
-    healthcheck:
-      test: ["CMD", "sleep", "0"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
     entrypoint: ["sleep", "infinity"]
     deploy:
       restart_policy:
@@ -114,6 +160,186 @@ services:
       resources:
         limits:
           memory: 128M
+          cpus: '0.1'
+
+  redis:
+    <<: [*common-config, *common-secrets, *logging-config]
+    image: redis:7.4-alpine
+    hostname: temporal-redis
+    command: >
+      redis-server
+      --requirepass $$(cat /run/secrets/redis_password)
+      --appendonly yes
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --save 900 1 300 10 60 10000
+      --dir /data
+      --loglevel notice
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "$$(cat /run/secrets/redis_password)", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+
+  minio:
+    <<: [*common-config, *common-secrets, *logging-config]
+    image: minio/minio:latest
+    hostname: temporal-minio
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_root_user
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_root_password
+      MINIO_REGION: local
+      MINIO_BROWSER: "on"
+      MINIO_PROMETHEUS_AUTH_TYPE: "public"
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+      - backup_staging:/backups:rw
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+
+  # -------------------------------------------------------------------------
+  # BACKUP AGENT
+  # -------------------------------------------------------------------------
+
+  backup-agent:
+    <<: [*common-config, *common-secrets, *logging-config]
+    image: python:3.11-alpine
+    hostname: temporal-backup
+    environment:
+      # S3 Configuration
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET_NAME: container-d-backups
+      S3_ACCESS_KEY_FILE: /run/secrets/minio_root_user
+      S3_SECRET_KEY_FILE: /run/secrets/minio_root_password
+      S3_REGION: local
+      # Backup Scheduling
+      BACKUP_SCHEDULE_FULL: "0 2 * * 0"
+      BACKUP_SCHEDULE_DIFF: "0 2 * * 1-6"
+      BACKUP_SCHEDULE_WAL: "*/5 * * * *"
+      BACKUP_SCHEDULE_REDIS: "*/15 * * * *"
+      BACKUP_SCHEDULE_MINIO: "0 * * * *"
+      BACKUP_VERIFY_SCHEDULE: "0 4 * * *"
+      # Retention
+      BACKUP_HOT_TIER_RETENTION_HOURS: "24"
+      BACKUP_WARM_TIER_RETENTION_DAYS: "7"
+      BACKUP_COLD_TIER_RETENTION_DAYS: "90"
+      BACKUP_DELETE_AFTER_DAYS: "365"
+      # Monitoring
+      HEALTH_PORT: 8082
+      PROMETHEUS_ENABLED: "true"
+      # Database connections
+      PGHOST: temporal-postgres
+      PGPORT: 5432
+      PGDATABASE: docintel
+      TEMPORAL_ADMIN_USER: docintel
+      TEMPORAL_DB_NAME: temporal
+      # Logging
+      LOG_LEVEL: INFO
+      STRUCTLOG_FORMAT: json
+    volumes:
+      - backup_staging:/backups:rw
+      - postgres_data:/source/postgres:ro
+      - temporal_data:/source/temporal:ro
+      - redis_data:/source/redis:ro
+      - minio_data:/source/minio:ro
+      - /opt/infra/backup/scripts:/opt/backup:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "127.0.0.1:8082:8082"
+    entrypoint: ["/opt/backup/entrypoint.sh"]
+    command: ["--daemon"]
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8082/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+
+  # -------------------------------------------------------------------------
+  # OBSERVABILITY STACK (Loki 3.0 + Fluent Bit)
+  # -------------------------------------------------------------------------
+
+  loki:
+    <<: *common-config
+    image: grafana/loki:3.3.2
+    hostname: temporal-loki
+    command: -config.file=/etc/loki/config.yml
+    environment:
+      - LOKI_RETENTION_PERIOD=2555h
+      - LOKI_BLOOM_FILTERS_ENABLED=true
+    volumes:
+      - ./loki/config.yml:/etc/loki/config.yml:ro
+      - loki_data:/loki
+    ports:
+      - "127.0.0.1:3100:3100"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3100/ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+
+  fluent-bit:
+    <<: *common-config
+    image: cr.fluentbit.io/fluent/fluent-bit:3.1.9
+    hostname: temporal-fluent-bit
+    environment:
+      - LOKI_HTTP_PORT=3100
+      - S3_ENDPOINT=http://minio:9000
+      - S3_AUDIT_BUCKET=container-d-backups-audit
+      - S3_REGION=local
+      - ENVIRONMENT=prod
+      - HOSTNAME=${HOSTNAME:-dip-node-01}
+      - GDPR_ENABLED=true
+    volumes:
+      - ./fluent-bit/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - ./fluent-bit/parsers.conf:/fluent-bit/etc/parsers.conf:ro
+      - ./fluent-bit/redact.lua:/fluent-bit/etc/redact.lua:ro
+      - /var/dip:/var/dip:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/log:/var/log:ro
+      - /tmp/fluent-bit:/tmp
+    ports:
+      - "127.0.0.1:2020:2020"
+      - "24224:24224/tcp"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:2020/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+          cpus: '0.1'
 
 networks:
   dip-final-network:
@@ -121,4 +347,20 @@ networks:
 
 volumes:
   postgres_data:
+  minio_data:
+  redis_data:
   backup_staging:
+  loki_data:
+  temporal_data:
+
+secrets:
+  postgres_user:
+    external: true
+  postgres_password:
+    external: true
+  redis_password:
+    external: true
+  minio_root_user:
+    external: true
+  minio_root_password:
+    external: true
